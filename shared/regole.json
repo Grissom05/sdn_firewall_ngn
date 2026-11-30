@@ -1,0 +1,13 @@
+[
+    {
+        "id": 1,
+        "name_rule": "tcp_2020_BLOCK",
+        "description": "Block every outgoing TCP packet on 2020 port",
+        "ip_src": "10.0.0.0/8",
+        "ip_dst": "203.0.113.0/24",
+        "port": 2020,
+        "protocol": "tcp",
+        "action": "drop"
+    }
+    
+]
