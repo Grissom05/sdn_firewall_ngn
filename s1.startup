@@ -1,7 +1,8 @@
 ip addr add 192.168.100.1/24 dev eth0
 ip link set eth0 up
 
-/usr/share/openvswitch/scripts/ovs-ctl start
+# Evita l'abort di ovs-vswitchd quando mlockall supera il limite del container.
+/usr/share/openvswitch/scripts/ovs-ctl --no-mlockall start
 
 ip link set eth1 up
 ip link set eth2 up
