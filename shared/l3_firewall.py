@@ -24,6 +24,7 @@ from ryu.controller.handler import CONFIG_DISPATCHER, MAIN_DISPATCHER, set_ev_cl
 from ryu.ofproto import ofproto_v1_3
 from ryu.lib.packet import packet, ethernet, arp, ipv4, ether_types
 import dos
+from stateful_firewall import FlowKey, StatefulFirewall, rule_matches_flow
 
 GW_MAC = "02:00:00:00:00:01"  # MAC virtuale del gateway, uguale per tutte le zone
 
@@ -43,7 +44,6 @@ GW_IPS = {gw for _, gw in ZONES.values()}  # crea un set con tutti gli IP dei ga
     
 
 PRIO_MISS = 0# regola di default: manda al controller tutto ciò che non conosce
-PRIO_ALLOW = 150 
 PRIO_ROUTE = 60   # inoltro tra zone
 PRIO_FIREWALL = 100
 
@@ -61,6 +61,9 @@ class L3Firewall(app_manager.RyuApp):
         self.last_sample = None
         self.monitor_thread = None
         self.blocked = {} 
+        self.stateful = StatefulFirewall()
+        self.rules = []
+        self.allow_rules = []
 
         self.hosts = {}  # IP -> (MAC, porta): memoria degli host conosciuti dal controller
     @set_ev_cls(ofp_event.EventOFPSwitchFeatures, CONFIG_DISPATCHER)
@@ -223,6 +226,14 @@ class L3Firewall(app_manager.RyuApp):
 
         ofp, parser = dp.ofproto, dp.ofproto_parser
 
+        source_zone = self.zone_of(ip.src)
+        if source_zone != in_port:
+            self.logger.warning(
+                "Pacchetto scartato: IP sorgente %s non appartiene alla zona della porta %s",
+                ip.src, in_port
+            )
+            return
+
         self.hosts[ip.src] = (eth.src, in_port)  # impara il mittente
 
         if eth.dst != GW_MAC:
@@ -250,6 +261,40 @@ class L3Firewall(app_manager.RyuApp):
 
         dst_mac = entry[0]
 
+        flow = None
+        tcp_flags = 0
+        tcp_seq = 0
+        tcp_ack = 0
+        if isinstance(l4_pkt, tcp.tcp):
+            flow = FlowKey("tcp", ip.src, l4_pkt.src_port, ip.dst, l4_pkt.dst_port)
+            tcp_flags = l4_pkt.bits
+            tcp_seq = l4_pkt.seq
+            tcp_ack = l4_pkt.ack
+        elif isinstance(l4_pkt, udp.udp):
+            flow = FlowKey("udp", ip.src, l4_pkt.src_port, ip.dst, l4_pkt.dst_port)
+
+        if flow is not None:
+            if any(
+                rule["action"] == "drop" and rule_matches_flow(rule, flow)
+                for rule in self.rules
+            ):
+                return
+
+            allow_new = source_zone in (1, 2, 3) or any(
+                rule_matches_flow(rule, flow)
+                for rule in self.allow_rules
+            )
+            idle_timeout = self.stateful.process_packet(
+                flow, tcp_flags=tcp_flags, tcp_seq=tcp_seq, tcp_ack=tcp_ack,
+                allow_new=allow_new
+            )
+            if idle_timeout is None:
+                self.logger.debug(
+                    "Flusso TCP/UDP non autorizzato: %s:%s -> %s:%s",
+                    flow.src_ip, flow.src_port, flow.dst_ip, flow.dst_port
+                )
+                return
+
         # Azioni da eseguire per inoltrare il pacchetto
         actions = [
             parser.OFPActionDecNwTtl(),
@@ -261,7 +306,18 @@ class L3Firewall(app_manager.RyuApp):
         # Crea una regola che riconosce i pacchetti diretti a questo IP
         match = self.flow_match(parser, ip, l4_pkt)
 
-        self.add_flow(dp, PRIO_ROUTE, match, actions, idle_timeout=60) #senza idle_timeout=60 lo switch si riempirebbe dato che ogni connessione creerebbe una regola nuova
+        if flow is None:
+            # ICMP e gli altri protocolli mantengono il comportamento precedente.
+            self.add_flow(dp, PRIO_ROUTE, match, actions, idle_timeout=60)
+        else:
+            # TCP/UDP passano dal controller per aggiornare lo stato a ogni pacchetto.
+            controller_actions = [
+                parser.OFPActionOutput(ofp.OFPP_CONTROLLER, ofp.OFPCML_NO_BUFFER)
+            ]
+            self.add_flow(
+                dp, PRIO_ROUTE, match, controller_actions,
+                idle_timeout=idle_timeout
+            )
 
         self.logger.debug("Route installata: verso %s -> porta %s", ip.dst, out_port)
 
@@ -297,9 +353,13 @@ class L3Firewall(app_manager.RyuApp):
         try:
             rules = firewall_rules.load_rules(firewall_rules.RULES_FILE)
         except firewall_rules.RuleError as e:
+            self.rules = []
+            self.allow_rules = []
             self.logger.error("Errore nel caricamento delle regole: %s", e)
             return
 
+        self.rules = rules
+        self.allow_rules = []
         drop_count = 0
         allow_count = 0
         skipped_count = 0
@@ -335,13 +395,10 @@ class L3Firewall(app_manager.RyuApp):
                                  rule_name, PRIO_FIREWALL)
 
             elif action == "allow":
-                # Il pacchetto va al controller, che lo inoltra e installa la route
-                actions = [parser.OFPActionOutput(ofp.OFPP_CONTROLLER,
-                                                  ofp.OFPCML_NO_BUFFER)]
-                self.add_flow(dp, PRIO_ALLOW, match, actions)
+                # La regola autorizza l'avvio del flusso e viene valutata dal controller.
+                self.allow_rules.append(rule)
                 allow_count += 1
-                self.logger.info("Regola ALLOW installata: %s (priorita' %s)",
-                                 rule_name, PRIO_ALLOW)
+                self.logger.info("Regola ALLOW caricata: %s", rule_name)
 
             else:
                 # Rete di sicurezza: la validazione dovrebbe aver gia' respinto questa azione
