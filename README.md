@@ -35,8 +35,9 @@ Ryu/OS-Ken → messaggi OpenFlow → switch OVS. La porta OpenFlow (6653) è dis
 dalla porta REST (8080). La configurazione Kathara attuale avvia il listener
 OpenFlow; l'endpoint REST va abilitato nel controller prima dell'integrazione
 con il backend. L'applicazione custom non è caricata automaticamente: per
-eseguirla, il file deve essere disponibile nel nodo `ctrl` e passato a
-`ryu-manager`.
+eseguirla, `l3_firewall.py` e i moduli `firewall_rules.py`, `dos.py` e
+`stateful_firewall.py` devono essere disponibili nel nodo `ctrl`; avviare poi
+`ryu-manager` indicando `l3_firewall.py`.
 
 ### Stato dello scheletro
 
@@ -50,6 +51,20 @@ eseguirla, il file deve essere disponibile nel nodo `ctrl` e passato a
   dichiarano regole API come attive e non le sincronizzano ancora col controller.
 - Rilevamento dinamico, persistenza, GUI e applicazione OpenFlow sono fasi
   successive per le regole create via API.
+
+### Firewall stateful
+
+- TCP e UDP mantengono lo stato dei flussi nel controller; sono consentite le
+  risposte solo se corrispondono a un flusso autorizzato.
+- I nuovi flussi dalle LAN (porte 1–3) sono consentiti, salvo le regole `drop`.
+  I flussi iniziati dalla zona EXT (porta 4) richiedono una regola `allow`.
+- Per TCP si accettano nuovi flussi solo con SYN iniziale; lo stato diventa
+  stabilito dopo il SYN/ACK di risposta e l'ACK finale. I flussi inattivi
+  scadono dopo 300 secondi (30 durante l'apertura). UDP scade dopo 60 secondi.
+- Per aggiornare lo stato a ogni pacchetto TCP/UDP, questi flussi passano dal
+  controller: è una versione base, non ottimizzata per throughput elevato.
+- ICMP e gli altri protocolli mantengono per ora il precedente comportamento
+  senza tracking dello stato.
 
 ## Avvio rapido del backend
 
@@ -82,6 +97,9 @@ kathara lstart
 
 
 Se il laboratorio è già avviato, non serve ripetere questo comando.
+Lo startup di `s1` avvia Open vSwitch con `--no-mlockall`: nel container il
+limite di memoria bloccabile è 64 MiB e il default faceva abortire
+`ovs-vswitchd` durante l'avvio dei thread.
 2. Verifica della rete di management
 Dentro ctrl
 Accedi al controller:
