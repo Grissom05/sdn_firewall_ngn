@@ -258,9 +258,11 @@ class L3Firewall(app_manager.RyuApp):
             )
 
             return
+        
 
         dst_mac = entry[0]
 
+        match = self.flow_match(parser, ip, l4_pkt)
         flow = None
         tcp_flags = 0
         tcp_seq = 0
@@ -304,7 +306,7 @@ class L3Firewall(app_manager.RyuApp):
         ]
 
         # Crea una regola che riconosce i pacchetti diretti a questo IP
-        match = self.flow_match(parser, ip, l4_pkt)
+        
 
         if flow is None:
             # ICMP e gli altri protocolli mantengono il comportamento precedente.
