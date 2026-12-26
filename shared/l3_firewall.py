@@ -24,9 +24,12 @@ from ryu.controller.handler import CONFIG_DISPATCHER, MAIN_DISPATCHER, set_ev_cl
 from ryu.ofproto import ofproto_v1_3
 from ryu.lib.packet import packet, ethernet, arp, ipv4, ether_types
 import dos
-from stateful_firewall import FlowKey, StatefulFirewall, rule_matches_flow
+import port_scan # importo il file che ho creato per riconoscere i port scan
+import arp_spoof # importo il file che ho creato per riconoscere ARP/MAC spoofing
+from stateful_firewall import FlowKey, StatefulFirewall, TCP_ACK, TCP_SYN, rule_matches_flow
 
 GW_MAC = "02:00:00:00:00:01"  # MAC virtuale del gateway, uguale per tutte le zone
+TCP_FIN = 0x01  # bit FIN dei flag TCP (serve per riconoscere FIN/XMAS scan)
 
 
 # porta OpenFlow -> (rete della zona, IP del gateway)
@@ -41,7 +44,7 @@ GW_IPS = {gw for _, gw in ZONES.values()}  # crea un set con tutti gli IP dei ga
 
 
 # Priorità delle regole
-    
+
 
 PRIO_MISS = 0# regola di default: manda al controller tutto ciò che non conosce
 PRIO_ROUTE = 60   # inoltro tra zone
@@ -55,12 +58,15 @@ class L3Firewall(app_manager.RyuApp):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.dos = dos.DosDetector()
+        self.port_scan = port_scan.PortScanDetector() # accendo il controllore del port scan (come quello del DoS)
+        self.arp_spoof = arp_spoof.ArpSpoofDetector(gw_ips=GW_IPS, gw_mac=GW_MAC) # accendo il controllore ARP/MAC spoofing
         self.flow_counts = {}   # chiave flusso -> ultimo packet_count
         self.ip_total = {}      # IP sorgente -> pacchetti cumulativi
         self.reply_buf = []     # statistiche arrivate a pezzi
         self.last_sample = None
         self.monitor_thread = None
-        self.blocked = {} 
+        self.blocked = {}  # IP -> quando scade il blocco
+        self.block_reasons = {}  # IP -> motivo del blocco (DoS / Port scan)
         self.stateful = StatefulFirewall()
         self.rules = []
         self.allow_rules = []
@@ -94,9 +100,11 @@ class L3Firewall(app_manager.RyuApp):
         for ip, expires in list(self.blocked.items()):
             remaining = int(expires - now)
             if remaining > 0:
-                self.block_source(dp, ip, remaining)   # ripristina il blocco con il tempo residuo
+                self.block_source(dp, ip, remaining,
+                                  reason=self.block_reasons.get(ip, "DoS"))
             else:
                 del self.blocked[ip]
+                self.block_reasons.pop(ip, None)
 
         self.logger.info("Switch %s connesso", dp.id)
 
@@ -169,16 +177,30 @@ class L3Firewall(app_manager.RyuApp):
 
         #per fare il dDos mi serve anche il protocollo di livello 4 che può essere tcp o udp o icmp
         l4_pkt = (pkt.get_protocol(tcp.tcp) or pkt.get_protocol(udp.udp) or pkt.get_protocol(icmp.icmp))
-        
+
         if arp_pkt:
-            self.handle_arp(dp, in_port, arp_pkt)
+            self.handle_arp(dp, in_port, eth, arp_pkt)
 
         elif ip_pkt:
             self.handle_ip(dp, msg, in_port, eth, ip_pkt, l4_pkt)
 
-    def handle_arp(self, dp, in_port, a):
+    def handle_arp(self, dp, in_port, eth, a):
 
-        self.hosts[a.src_ip] = (a.src_mac, in_port)  # impara chi ha mandato la richiesta ARP
+        # controllo se il pacchetto ARP è sospetto: se è spoofing loggo e scarto
+        # (non uso block_source, altrimenti un attaccante potrebbe far bloccare la vittima)
+        zone_ok = self.zone_of(a.src_ip) == in_port
+        motivo = self.arp_spoof.check(
+            a.src_ip, a.src_mac, in_port, zone_ok=zone_ok, eth_src=eth.src
+        )
+        if motivo:
+            self.logger.warning(
+                "ARP spoofing rilevato sulla porta %s (%s -> %s): %s",
+                in_port, a.src_ip, a.src_mac, motivo
+            )
+            return
+
+        if a.src_ip != "0.0.0.0":
+            self.hosts[a.src_ip] = (a.src_mac, in_port)  # impara chi ha mandato la richiesta ARP
 
         # Se la richiesta riguarda uno degli IP dei gateway, risponde il controller
         if a.opcode == arp.ARP_REQUEST and a.dst_ip in GW_IPS:
@@ -234,10 +256,72 @@ class L3Firewall(app_manager.RyuApp):
             )
             return
 
+        # source_zone == in_port è già stato verificato qui sopra, quindi zone_ok=True
+        motivo = self.arp_spoof.check(ip.src, eth.src, in_port, zone_ok=True)
+        if motivo:
+            self.logger.warning(
+                "MAC/IP spoofing rilevato sulla porta %s (%s -> %s): %s",
+                in_port, ip.src, eth.src, motivo
+            )
+            return
+
         self.hosts[ip.src] = (eth.src, in_port)  # impara il mittente
 
         if eth.dst != GW_MAC:
             return  # non è destinato al gateway: non va instradato
+
+        # Costruisco subito il flusso e controllo il port scan PRIMA di cercare
+        # la destinazione: altrimenti i probe verso host sconosciuti o
+        # inesistenti uscirebbero dalla porta ARP senza essere mai contati.
+        match = self.flow_match(parser, ip, l4_pkt)
+        flow = None
+        tcp_flags = 0
+        tcp_seq = 0
+        tcp_ack = 0
+        if isinstance(l4_pkt, tcp.tcp):
+            flow = FlowKey("tcp", ip.src, l4_pkt.src_port, ip.dst, l4_pkt.dst_port)
+            tcp_flags = l4_pkt.bits
+            tcp_seq = l4_pkt.seq
+            tcp_ack = l4_pkt.ack
+        elif isinstance(l4_pkt, udp.udp):
+            flow = FlowKey("udp", ip.src, l4_pkt.src_port, ip.dst, l4_pkt.dst_port)
+
+
+        if flow is not None:
+            # se questo utente è già bloccato, scarto subito il pacchetto senza fare altri controlli
+            # (serve se arrivano pacchetti già in viaggio mentre il blocco è appena partito)
+            if self.blocked.get(flow.src_ip, 0) > time.time():
+                return
+
+            # controllo il port scan solo per chi arriva da fuori (porta 4 = zona EXT)
+            if source_zone == 4:
+                is_scan_probe = False # parto supponendo che NON sia un tentativo sospetto
+                if flow.protocol == "tcp":
+                    # per TCP guardo i tentativi di sondaggio senza ACK:
+                    # SYN (scan normale), FIN (FIN/XMAS scan) o nessun flag (NULL scan).
+                    # Le risposte normali hanno ACK, quindi non fanno falsi allarmi.
+                    is_scan_probe = bool(
+                        not (tcp_flags & TCP_ACK)
+                        and ((tcp_flags & (TCP_SYN | TCP_FIN)) or tcp_flags == 0)
+                    )
+                elif flow.protocol == "udp":
+                    # per UDP controllo se questo pacchetto è solo la risposta a una richiesta
+                    # partita prima dalla nostra LAN: se non c'è (o è scaduta), allora è un nuovo tentativo
+                    rev = self.stateful.connections.get(flow.reverse())
+                    is_scan_probe = (
+                        rev is None or time.monotonic() - rev.last_seen >= rev.idle_timeout
+                    )
+
+                # se è davvero un nuovo tentativo, lo mando al rilevatore in port_scan.py
+                # se risponde True vuol dire che ha superato le 20 porte in 10 secondi: lo blocco per 30 s
+                if is_scan_probe and self.port_scan.update(
+                    flow.src_ip, flow.dst_port, protocol=flow.protocol
+                ):
+                    self.block_source(
+                        dp, flow.src_ip, port_scan.BLOCK_SECONDS, reason="Port scan"
+                    )
+                    return
+
 
         out_port = self.zone_of(ip.dst)  # individua la porta della rete di destinazione
 
@@ -258,22 +342,8 @@ class L3Firewall(app_manager.RyuApp):
             )
 
             return
-        
 
         dst_mac = entry[0]
-
-        match = self.flow_match(parser, ip, l4_pkt)
-        flow = None
-        tcp_flags = 0
-        tcp_seq = 0
-        tcp_ack = 0
-        if isinstance(l4_pkt, tcp.tcp):
-            flow = FlowKey("tcp", ip.src, l4_pkt.src_port, ip.dst, l4_pkt.dst_port)
-            tcp_flags = l4_pkt.bits
-            tcp_seq = l4_pkt.seq
-            tcp_ack = l4_pkt.ack
-        elif isinstance(l4_pkt, udp.udp):
-            flow = FlowKey("udp", ip.src, l4_pkt.src_port, ip.dst, l4_pkt.dst_port)
 
         if flow is not None:
             if any(
@@ -306,7 +376,7 @@ class L3Firewall(app_manager.RyuApp):
         ]
 
         # Crea una regola che riconosce i pacchetti diretti a questo IP
-        
+
 
         if flow is None:
             # ICMP e gli altri protocolli mantengono il comportamento precedente.
@@ -338,14 +408,23 @@ class L3Firewall(app_manager.RyuApp):
         msg = ev.msg
 
 
-        if msg.reason == ofproto_v1_3.OFPRR_HARD_TIMEOUT:
+        # Una regola in scadenza segna la fine di un blocco solo se e' a
+        # priorita' firewall e il blocco risulta davvero scaduto: cosi' una
+        # regola statica che scade prima non sblocca nessuno in anticipo e
+        # non cancella lo storico del port scan.
+        if (msg.reason == ofproto_v1_3.OFPRR_HARD_TIMEOUT
+                and msg.priority == PRIO_FIREWALL):
 
             ip = msg.match.get("ipv4_src")
 
-            if ip in self.blocked:
+            # Se nel frattempo e' partito un blocco piu' lungo, questa
+            # scadenza vecchia non deve annullarlo.
+            if ip in self.blocked and self.blocked[ip] <= time.time() + 1:
+                reason = self.block_reasons.pop(ip, None)
                 del self.blocked[ip]
-            self.logger.info("Regola scaduta (priorita' %s): il blocco e' finito",
-                msg.priority)
+                if reason == "Port scan":
+                    self.port_scan.forget(ip)
+                self.logger.info("Blocco scaduto per %s (%s)", ip, reason)
 
     def install_static_rules(self, dp):
 
@@ -448,7 +527,7 @@ class L3Firewall(app_manager.RyuApp):
                 out_port=dp.ofproto.OFPP_ANY,  # qualsiasi porta
                 out_group=dp.ofproto.OFPG_ANY,
                 match=dp.ofproto_parser.OFPMatch())) #si chiede le statistiche di tutte le regole dello switch
-            
+
             hub.sleep(1)
 
 
@@ -468,12 +547,10 @@ class L3Firewall(app_manager.RyuApp):
 
             self._update_dos(ev.msg.datapath, stats)
 
-    
-
 
     def _update_dos(self, dp, stats):
 
-        
+
         elapsed= time.time() - self.last_sample if self.last_sample else 1
         self.last_sample = time.time()
 
@@ -504,7 +581,14 @@ class L3Firewall(app_manager.RyuApp):
             self.block_source(dp, ip, dos.BLOCK_SECONDS)
 
 
-    def block_source(self, dp, ip, seconds):
+    # aggiungo reason="DoS" come default così il DoS funziona come prima,
+    # ma dal port scan posso passare reason="Port scan" per scriverlo chiaro nel log
+
+    def block_source(self, dp, ip, seconds, reason="DoS"):
+        # Un blocco nuovo non deve mai accorciare un blocco gia' attivo piu' lungo.
+        remaining = self.blocked.get(ip, 0) - time.time()
+        if remaining > seconds:
+            seconds = int(remaining) + 1
         ofp = dp.ofproto
         parser = dp.ofproto_parser
         match = parser.OFPMatch(eth_type=0x0800, ipv4_src=ip)
@@ -512,6 +596,7 @@ class L3Firewall(app_manager.RyuApp):
                                       match=match, instructions=[],
                                       hard_timeout=seconds,
                                       flags=ofp.OFPFF_SEND_FLOW_REM))
-        self.logger.warning("DoS rilevato da %s: bloccato per %s s", ip, seconds)
+        self.logger.warning("%s rilevato da %s: bloccato per %s s", reason, ip, seconds)
 
         self.blocked[ip] = time.time() + seconds
+        self.block_reasons[ip] = reason
